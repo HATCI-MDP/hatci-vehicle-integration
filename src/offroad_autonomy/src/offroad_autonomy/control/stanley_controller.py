@@ -92,6 +92,9 @@ _BORDER_PX = 3
 #: split the trail (same rule as the planner).
 _EDGE_MERGE_GAP_M = 0.6
 _EDGE_EMA = 0.5
+#: Longest frame gap the per-second steering rate limit credits, so a stall cannot
+#: license one large jump. Above BeamNG's ~0.25 s frame interval.
+_RATE_MAX_DT_S = 0.5
 
 
 def path_to_ground(
@@ -248,6 +251,10 @@ class StanleyController:
             max(config.steer_cap_high_speed_mps, self._cap_full_speed + 1e-3)
         )
         self._cap_at_high = float(np.clip(config.steer_cap_at_high_speed, 0.05, 1.0))
+        self._cap_lat_accel = float(max(config.steer_cap_lateral_accel_mps2, 0.0))
+        self._max_rate = float(max(config.max_steering_rate_per_s, 0.0))
+        self._min_rate = float(np.clip(config.min_steering_rate_per_s, 0.0, self._max_rate))
+        self._lat_jerk = float(max(config.steering_lateral_jerk_mps3, 0.0))
         self._wheelbase = float(max(config.wheelbase_m, 0.5))
         self._max_wheel_angle = math.radians(max(config.max_wheel_angle_deg, 1.0))
         self._path_end_margin = float(max(config.path_end_margin_m, 0.0))
@@ -269,6 +276,7 @@ class StanleyController:
             config.camera, config.preprocess_width, config.preprocess_height
         )
         self._prev_steering = 0.0
+        self._prev_steering_time: float | None = None
         self._prev_target: float | None = None
         self._comfort_brake = float(np.clip(config.comfort_brake, 0.0, config.max_brake))
         self._min_curvature_span = float(max(config.min_curvature_span_m, 0.5))
@@ -299,7 +307,7 @@ class StanleyController:
 
     def compute(self, plan: PathPlan, state: VehicleState) -> ControlCommand:
         debug, path = self._lateral_control(plan, state)
-        steering = self._smooth_steering(debug.desired_steering)
+        steering = self._smooth_steering(debug.desired_steering, max(state.speed_mps, 0.0))
         debug.final_steering = steering
         throttle, brake = self._longitudinal_control(plan, state, path, debug)
 
@@ -327,7 +335,24 @@ class StanleyController:
         """Full lock is for crawling; at speed it rolls the vehicle."""
         span = self._cap_high_speed - self._cap_full_speed
         ratio = float(np.clip((speed_mps - self._cap_full_speed) / span, 0.0, 1.0))
-        return 1.0 - ratio * (1.0 - self._cap_at_high)
+        cap = 1.0 - ratio * (1.0 - self._cap_at_high)
+        if self._cap_lat_accel > 0.0 and speed_mps > 0.0:
+            # The wheel angle whose steady-state arc, v^2 * tan(wheel) / L, reaches
+            # the budget: the same physical limit at every speed, where the linear
+            # cap above is only right near the speeds it was tuned at.
+            wheel = math.atan(self._cap_lat_accel * self._wheelbase / (speed_mps * speed_mps))
+            cap = min(cap, self.wheel_to_command(wheel))
+        return cap
+
+    def steering_rate_limit(self, speed_mps: float) -> float:
+        """Command units per second. Lateral acceleration is v^2 * tan(wheel) / L, so
+        a given wheel rate changes it v^2 times faster at speed; scheduling the rate
+        as jerk * L / v^2 keeps the lateral jerk the same at every speed.
+        """
+        if self._lat_jerk <= 0.0 or speed_mps <= 0.0:
+            return self._max_rate
+        wheel_rate = self._lat_jerk * self._wheelbase / (speed_mps * speed_mps)
+        return float(np.clip(self.wheel_to_command(wheel_rate), self._min_rate, self._max_rate))
 
     def wheel_to_command(self, wheel_angle: float) -> float:
         return wheel_angle / self._max_wheel_angle
@@ -519,15 +544,24 @@ class StanleyController:
             out.append(smoothed)
         return out[0], out[1]
 
-    def _smooth_steering(self, steering_cmd: float) -> float:
+    def _smooth_steering(self, steering_cmd: float, speed_mps: float = 0.0) -> float:
         blended = self._prev_steering + self._steering_alpha * (steering_cmd - self._prev_steering)
-        delta = float(
-            np.clip(
-                blended - self._prev_steering,
-                -self._max_steering_delta,
-                self._max_steering_delta,
-            )
-        )
+        max_step = self._max_steering_delta
+        if self._max_rate > 0.0:
+            # A per-frame cap means something different at every frame rate: 0.3
+            # per frame was ~1.2/s at BeamNG's 4 FPS and ~9/s at the vehicle's 30.
+            # Wall-clock timed, so only for a loop that runs in real time.
+            now = time.perf_counter()
+            # The first frame after a start or reset has no interval to measure and
+            # is credited the longest gap, as a stall would be. Holding it instead
+            # left the steering that far behind for a whole rate-limited recovery.
+            dt = _RATE_MAX_DT_S
+            if self._prev_steering_time is not None:
+                # Capped so a stalled frame cannot license one large jump.
+                dt = float(np.clip(now - self._prev_steering_time, 0.0, _RATE_MAX_DT_S))
+            self._prev_steering_time = now
+            max_step = self.steering_rate_limit(speed_mps) * dt
+        delta = float(np.clip(blended - self._prev_steering, -max_step, max_step))
         self._prev_steering = float(np.clip(self._prev_steering + delta, -1.0, 1.0))
         return self._prev_steering
 
@@ -684,6 +718,7 @@ class StanleyController:
 
     def reset(self) -> None:
         self._prev_steering = 0.0
+        self._prev_steering_time = None
         self._prev_target = None
         self._prev_abs_cte = None
         self._prev_time = None

@@ -186,6 +186,48 @@ control:
   # keeps the lookahead inside the path with margin to spare.
   lookahead_max_m: 12.0
 
+  # Speed-adaptive steering, off unless set (all default to 0).
+  # max_steering_rate_per_s > 0 replaces the per-frame max_steering_delta with a
+  # per-second limit, timed by the wall clock. steering_lateral_jerk_mps3 then
+  # lowers it with speed as jerk * wheelbase / v^2, so the lateral jerk a given
+  # steering change causes is the same at every speed, never below
+  # min_steering_rate_per_s. steer_cap_lateral_accel_mps2 caps the wheel angle at
+  # v^2 * tan(wheel) / wheelbase = this.
+  #
+  # Tuned offline on scripts/sbend_sim.py's S-bend with the speed held as the
+  # driver would hold it (that variant is not committed): 30 FPS, 3 frames of delay,
+  # camera 1.07 m ahead of the axle, speed held as the driver would hold it, on
+  # the bends and speeds in the Nov 2026 bags (radius 13-50 m at 4.0-7.0 m/s)
+  # plus 7.5 and 9.0 m/s and 3-11 deg disturbances, 5 seeds each. Against the
+  # settings above alone, over 50 runs per condition:
+  #
+  #   actuator slew, delay    mean off-centre m    p95 lateral jerk m/s^3
+  #   0.9/s, 3 frames           0.21 -> 0.13          8.40 -> 4.88
+  #   0.9/s, 5 frames           0.21 -> 0.14          8.40 -> 4.89
+  #   0.5/s, 3 frames           0.22 -> 0.14          4.67 -> 4.18
+  #   2.0/s, 3 frames           0.21 -> 0.13         17.34 -> 5.20
+  #
+  # with no edge frames and the worst offset no larger than before in any row
+  # (1.08 -> 1.04, 1.17 -> 1.13, 1.20 -> 1.18, 0.99 -> 0.96 m). The
+  # vehicle's real steering slew and actuation delay are unmeasured; those four
+  # rows are the range we checked.
+  #
+  # The default falloff scales the WHOLE command: the near road is hidden by
+  # the hood, so steering is always the pursuit arc and has no separate
+  # feedforward to protect. At 7.5 m/s it steered every bend 26% short of its
+  # own arc. Removing it alone took mean off-centre from 0.19 to 0.12 m.
+  steer_speed_falloff: 0.0
+  # 1.2/s at crawl, 0.45/s at 7.5 m/s, floored at 0.4/s from about 8 m/s. Below
+  # jerk 5 / floor 0.4 the 9 deg disturbance at 7.5 m/s went 3.9 m wide, and
+  # with 5 frames of delay a 0.3 floor left the road.
+  max_steering_rate_per_s: 1.2
+  min_steering_rate_per_s: 0.4
+  steering_lateral_jerk_mps3: 5.0
+  # Above the hardest the driver cornered in any bag (2.77 m/s^2), so it only
+  # removes commands no driver asked for; it never bound in the sim runs. The
+  # stack cannot slow the car, so a lower cap would run wide instead.
+  steer_cap_lateral_accel_mps2: 4.0
+
 mpc:
   # /vehicle_config: x_cam2axle 1070 mm. Default is 1.4. CenterlinePlanner
   # passes this to ArcPlanner as rear_axle_behind_camera_m, so it sets where

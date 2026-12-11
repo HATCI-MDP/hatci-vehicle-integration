@@ -473,6 +473,10 @@ class PipelineConfig:
     steer_cap_full_speed_mps: float = 2.0
     steer_cap_high_speed_mps: float = 5.0
     steer_cap_at_high_speed: float = 0.6
+    steer_cap_lateral_accel_mps2: float = 0.0
+    max_steering_rate_per_s: float = 0.0
+    min_steering_rate_per_s: float = 0.0
+    steering_lateral_jerk_mps3: float = 0.0
     max_target_speed_increase_mps: float = 0.1
     comfort_brake: float = 0.35
     min_curvature_span_m: float = 2.0

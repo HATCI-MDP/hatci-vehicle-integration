@@ -22,10 +22,28 @@ set -eo pipefail
 IMAGE="${IMAGE:-hatci-vehicle:draft7}"
 MODE="${1:-clip1}"
 
+# First run on a board: if the image is not in Docker yet, load it from the
+# tarball next to this script.
 if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
-  echo "run_vehicle: image $IMAGE not found. Load it with:" >&2
-  echo "  gunzip -c hatci-vehicle-draft7.tar.gz | docker load" >&2
-  exit 1
+  HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  TAR="${IMAGE_TAR:-$HERE/hatci-vehicle-${IMAGE##*:}.tar.gz}"
+  if [[ ! -f "$TAR" ]]; then
+    echo "run_vehicle: image $IMAGE not found and no tarball at $TAR." >&2
+    echo "  Put the tarball there, or set IMAGE_TAR=/path/to/file.tar.gz" >&2
+    exit 1
+  fi
+  echo "run_vehicle: image $IMAGE not in Docker; loading $TAR (one-time, a few minutes)..." >&2
+  if command -v pv >/dev/null 2>&1; then
+    pv "$TAR" | gunzip -c | docker load >&2
+  else
+    gunzip -c "$TAR" | docker load >&2
+  fi
+  if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+    echo "run_vehicle: load finished but $IMAGE still missing. The tarball holds:" >&2
+    docker images --format '  {{.Repository}}:{{.Tag}}' | grep -i hatci >&2 || true
+    echo "  Retag it (docker tag <that> $IMAGE) or run with IMAGE=<that tag>." >&2
+    exit 1
+  fi
 fi
 
 # ---------------------------------------------------------------------------
@@ -83,6 +101,23 @@ CAMERA=()
 if [ "$MODE" = "camera" ]; then
   CAMERA=(-v /dev:/dev --privileged)
   echo "run_vehicle: camera mode, relaxing device rules for the Tegra capture path" >&2
+
+  # NRU-230V camera: an IMX490 on Port#0 by default. Override with
+  # CAMERA_MODEL=... / CAMERA_PORT=N. See scripts/nru_camera.sh.
+  # shellcheck source=scripts/nru_camera.sh
+  source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/scripts/nru_camera.sh"
+  NRU_TAG=run_vehicle nru_camera_setup || exit 1
+  LIVE="$NRU_LIVE"
+
+  set -- "$MODE" "camera_index:=$VIDEO_IDX" "capture_width:=$CAM_W" "capture_height:=$CAM_H" \
+         "rotate_180:=${ROTATE_180:-false}" "${@:2}"
+
+  # Lets the camera node see which ports have video lock (written by nru-cam-port).
+  if [ -f "$LIVE" ]; then
+    CAMERA+=(-v "$LIVE:$LIVE:ro")
+  else
+    echo "run_vehicle: WARNING: $LIVE missing, camera node cannot check signal" >&2
+  fi
 fi
 
 # ---------------------------------------------------------------------------

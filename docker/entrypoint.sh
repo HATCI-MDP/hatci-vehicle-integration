@@ -58,12 +58,27 @@
 set -eo pipefail
 
 source /opt/ros/humble/setup.bash
-source /opt/ws/install/setup.bash
 
+# WS picks the colcon workspace to run. The image's own prebuilt one is the
+# default; dev.sh points it at a mounted checkout built with
+# `colcon build --symlink-install`, so source and config edits apply on the
+# next launch without rebuilding the image.
+WS="${WS:-/opt/ws}"
+if [ ! -f "$WS/install/setup.bash" ]; then
+  echo "entrypoint: $WS/install/setup.bash not found. Build that workspace first:" >&2
+  echo "entrypoint:   cd $WS && colcon build --symlink-install" >&2
+  exit 1
+fi
+source "$WS/install/setup.bash"
+
+# A workspace that carries its own configs/ uses them, so a config edit there
+# is what runs. CONFIG=... still overrides.
+if [ -z "${CONFIG:-}" ] && [ -f "$WS/configs/tmp_26s_demo.yaml" ]; then
+  CONFIG="$WS/configs/tmp_26s_demo.yaml"
+fi
 CONFIG="${CONFIG:-/bench/configs/tmp_26s_demo.yaml}"
 CLIPS=/bench/data/clips
 CANDIR=/bench/data/can
-REPLAY_WS=/opt/replay_ws/install/setup.bash
 
 IMAGE_TOPIC="${IMAGE_TOPIC:-/image_processing/image_compressed}"
 INFO_TOPIC="${IMAGE_TOPIC%/*}/camera_info"
@@ -162,26 +177,10 @@ done
 set -- ${ARGS[@]+"${ARGS[@]}"}
 
 # ---------------------------------------------------------------------------
-# ads_messages. Prefer whatever is already on the system, which on the vehicle
-# means HATCI's own package. Fall back to our reconstruction, which is correct
-# for replaying their bags and is NOT what should decode a live bus: Humble
-# matches publisher to subscriber on type name alone, with no structural check,
-# so a version skew against ours would decode to silent garbage.
+# ads_messages: HATCI's message package,
 # ---------------------------------------------------------------------------
 ensure_ads_messages () {
-  if ros2 pkg prefix ads_messages >/dev/null 2>&1; then
-    echo "entrypoint: ads_messages already present; using that one." >&2
-    return 0
-  fi
-  if [ -f "$REPLAY_WS" ]; then
-    source "$REPLAY_WS"
-    echo "entrypoint: using OUR reconstructed ads_messages ($REPLAY_WS)." >&2
-    echo "entrypoint:   Rebuilt from the schema embedded in HATCI's bags, so it" >&2
-    echo "entrypoint:   is correct for replaying those. For a LIVE bus, install" >&2
-    echo "entrypoint:   HATCI's package instead." >&2
-    return 0
-  fi
-  return 1
+  ros2 pkg prefix ads_messages >/dev/null 2>&1
 }
 
 # ---------------------------------------------------------------------------
@@ -206,14 +205,30 @@ case "$MODE" in
     # NV16 is not a preference. The device advertises UYVY first and OpenCV's
     # own V4L2 backend mis-decodes every format it offers; only NV16 pulled
     # through a GStreamer pipeline produces a correct frame.
+    #
+    # NRU-230V: with CAMERA_PORT set (dev.sh sets it)
+    if [ -z "${CAMERA_INDEX:-}" ] && [ -n "${CAMERA_PORT:-}" ] && [ -e "/dev/nru-port$CAMERA_PORT" ]; then
+      RDEV="$(stat -c '%t:%T' "/dev/nru-port$CAMERA_PORT")"
+      for v in /dev/video[0-9]*; do
+        [ "$(stat -c '%t:%T' "$v")" = "$RDEV" ] && { CAMERA_INDEX="${v#/dev/video}"; break; }
+      done
+      echo "entrypoint: Port#$CAMERA_PORT = /dev/video${CAMERA_INDEX:-?}" >&2
+    fi
+    SIZE_ARGS=()
+    case "${CAMERA_MODEL:-}" in
+      imx490) SIZE_ARGS=(capture_width:=2880 capture_height:=1860) ;;
+      isx031) SIZE_ARGS=(capture_width:=1920 capture_height:=1536) ;;
+      imx390) SIZE_ARGS=(capture_width:=1920 capture_height:=1080) ;;
+      isx021) SIZE_ARGS=(capture_width:=1920 capture_height:=1280) ;;
+    esac
     SOURCE_ARGS=(source:=camera "camera_index:=${CAMERA_INDEX:-0}"
                  "rotate_180:=${ROTATE_180:-true}" pixel_format:=NV16
-                 camera_fps:=30.0 width:=640)
+                 camera_fps:=30.0 width:=640 ${SIZE_ARGS[@]+"${SIZE_ARGS[@]}"})
     if [ "$WANT_CAN" = 1 ]; then
       if ! ensure_ads_messages; then
-        echo "entrypoint: live CAN needs the ads_messages package and none was" >&2
-        echo "entrypoint:   found. Install HATCI's, or rebuild this image with" >&2
-        echo "entrypoint:   replay/ staged. Continuing WITHOUT odometry." >&2
+        echo "entrypoint: live CAN needs ads_messages and $WS was built without" >&2
+        echo "entrypoint:   it. Rebuild the workspace with src/ads_messages in it." >&2
+        echo "entrypoint:   Continuing WITHOUT odometry." >&2
         WANT_CAN=0
       else
         CAN_ARGS=("can_topic:=${CAN_TOPIC:-/CAN}")
@@ -225,13 +240,15 @@ case "$MODE" in
     SOURCE_ARGS=(source:=bag "bag_path:=$BAG_PATH" width:=640)
     if [ "$WANT_CAN" = 1 ]; then
       if ! ensure_ads_messages; then
-        echo "entrypoint: cannot deserialize /CAN without ads_messages." >&2
+        echo "entrypoint: cannot replay /CAN: $WS was built without ads_messages." >&2
+        echo "entrypoint:   Rebuild the workspace with src/ads_messages in it." >&2
         echo "entrypoint:   Replaying images only; baseline planner." >&2
         WANT_CAN=0
       fi
     fi
     if [ "$WANT_CAN" = 1 ]; then
-      SOURCE_ARGS+=("bag_topics:=$IMAGE_TOPIC $INFO_TOPIC /CAN /vehicle_config")
+
+      SOURCE_ARGS+=("bag_topics:=$IMAGE_TOPIC $INFO_TOPIC /CAN")
       CAN_ARGS=("can_topic:=${CAN_TOPIC:-/CAN}")
       echo "entrypoint: replaying $BAG_PATH with its own CAN; BEV grid planner" >&2
     else

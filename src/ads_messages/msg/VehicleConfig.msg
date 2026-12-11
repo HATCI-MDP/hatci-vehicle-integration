@@ -5,7 +5,7 @@ std_msgs/Header header
 string vehicle_name
 string camera_name
 
-# Camera + lidar intrinsics and extrinsics
+# Camera intrinsics and extrinsics
 ExtraCameraInfo cam_intrinsics_extrinsics
 
 # Vehicle params
@@ -14,13 +14,6 @@ float32 accel
 float32 velocity
 uint32 wheelbase
 uint32 x_cam2axle
-uint32 hitch_height
-uint32 coupler_height
-
-# Hitch ball params
-uint32 x_position
-uint32 max_y
-uint32 max_x_error
 
 # CAN signal names
 CANSignals can_signals
